@@ -38,20 +38,28 @@ A fast, zero-dependency CLI tool to discover all tools installed on your system 
 
 ## Installation
 
-Clone the repository and run `install.sh`:
+### Option 1: One-Line Install via `pip` / `pipx`
+```bash
+pip install git+https://github.com/Prekarshamaxx123/LocalToolFinder.git
+```
+*(Or with `pipx` on Arch/Ubuntu/Debian:)*
+```bash
+pipx install git+https://github.com/Prekarshamaxx123/LocalToolFinder.git
+```
 
+### Option 2: One-Line Auto-OS Installer (`curl`)
+Automatically detects your OS, installs helper dependencies (`python3`, `man-db`, `fzf`), installs `name`, and configures your shell `PATH`:
+```bash
+curl -fsSL https://raw.githubusercontent.com/Prekarshamaxx123/LocalToolFinder/main/install.sh | bash
+```
+
+### Option 3: Manual Clone
 ```bash
 git clone https://github.com/Prekarshamaxx123/LocalToolFinder.git
 cd LocalToolFinder
 chmod +x install.sh
 ./install.sh
 ```
-
-What `install.sh` does automatically:
-1. Detects your OS and package manager.
-2. Checks and installs `python3`, `man-db` (`apropos`), and `fzf` if missing.
-3. Installs the `name` executable to `~/.local/bin/name` (or `/usr/local/bin/name` if run as `root`).
-4. Adds `~/.local/bin` to your shell config (`~/.zshrc`, `~/.bashrc`, or `~/.config/fish/config.fish`).
 
 ---
 

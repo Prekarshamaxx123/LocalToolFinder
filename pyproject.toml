@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "LocalToolFinder"
+version = "1.0.0"
+description = "A fast, auto-OS-detecting CLI tool (name) to discover installed system tools by name or description."
+readme = "README.md"
+requires-python = ">=3.8"
+authors = [
+    { name = "Prekarshamaxx123" }
+]
+
+[project.urls]
+Homepage = "https://github.com/Prekarshamaxx123/LocalToolFinder"
+Repository = "https://github.com/Prekarshamaxx123/LocalToolFinder"
+
+[tool.setuptools]
+py-modules = []
+script-files = ["name"]

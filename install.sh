@@ -122,12 +122,24 @@ else
 fi
 
 # 4. Install the 'name' executable
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RAW_URL="https://raw.githubusercontent.com/Prekarshamaxx123/LocalToolFinder/main/${TOOL_NAME}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 SOURCE_BIN="${SCRIPT_DIR}/${TOOL_NAME}"
+TMP_BIN=""
 
 if [[ ! -f "$SOURCE_BIN" ]]; then
-    err "Could not find '${TOOL_NAME}' script in ${SCRIPT_DIR}."
-    exit 1
+    info "Downloading '${TOOL_NAME}' from GitHub..."
+    TMP_BIN="$(mktemp)"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$RAW_URL" -o "$TMP_BIN"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$TMP_BIN" "$RAW_URL"
+    else
+        err "Neither curl nor wget found to download '${TOOL_NAME}'."
+        rm -f "$TMP_BIN"
+        exit 1
+    fi
+    SOURCE_BIN="$TMP_BIN"
 fi
 
 if [[ "$(id -u)" -eq 0 ]]; then
@@ -139,6 +151,7 @@ fi
 mkdir -p "$INSTALL_DIR"
 cp "$SOURCE_BIN" "${INSTALL_DIR}/${TOOL_NAME}"
 chmod 755 "${INSTALL_DIR}/${TOOL_NAME}"
+[[ -n "$TMP_BIN" ]] && rm -f "$TMP_BIN"
 ok "Installed '${TOOL_NAME}' to ${INSTALL_DIR}/${TOOL_NAME}"
 
 # 5. Add INSTALL_DIR to user shell PATH if not already configured
