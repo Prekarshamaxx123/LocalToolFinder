@@ -1,0 +1,585 @@
+#!/usr/bin/env python3
+"""
+name - System Tool Finder CLI
+Version: 1.0.0
+Owner: https://github.com/Prekarshamaxx123
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, asdict, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+VERSION = "1.0.0"
+OWNER_URL = "https://github.com/Prekarshamaxx123"
+
+
+class Colors:
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = enabled and sys.stdout.isatty()
+
+    def _c(self, code: str) -> str:
+        return code if self.enabled else ""
+
+    @property
+    def reset(self) -> str:
+        return self._c("\033[0m")
+
+    @property
+    def bold(self) -> str:
+        return self._c("\033[1m")
+
+    @property
+    def dim(self) -> str:
+        return self._c("\033[2m")
+
+    @property
+    def cyan(self) -> str:
+        return self._c("\033[36m")
+
+    @property
+    def green(self) -> str:
+        return self._c("\033[32m")
+
+    @property
+    def yellow(self) -> str:
+        return self._c("\033[33m")
+
+    @property
+    def magenta(self) -> str:
+        return self._c("\033[35m")
+
+    @property
+    def blue(self) -> str:
+        return self._c("\033[34m")
+
+    @property
+    def red(self) -> str:
+        return self._c("\033[31m")
+
+
+@dataclass
+class ToolEntry:
+    name: str
+    description: str
+    source: str  # "pkg", "man", "bin"
+    category: str = ""
+    version: str = ""
+    url: str = ""
+    path: str = ""
+    binaries: List[str] = field(default_factory=list)
+    is_system: bool = False
+
+
+def detect_os() -> Tuple[str, str]:
+    """Return (os_family, pkg_manager)."""
+    sys_name = platform.system().lower()
+    if sys_name == "darwin":
+        if shutil.which("brew"):
+            return ("macos", "brew")
+        return ("macos", "none")
+
+    os_id = ""
+    os_like = ""
+    os_release = Path("/etc/os-release")
+    if os_release.exists():
+        for line in os_release.read_text(errors="ignore").splitlines():
+            if line.startswith("ID="):
+                os_id = line.split("=", 1)[1].strip().strip('"').lower()
+            elif line.startswith("ID_LIKE="):
+                os_like = line.split("=", 1)[1].strip().strip('"').lower()
+
+    if shutil.which("pacman") or os_id in ("arch", "omarchy", "manjaro", "endeavouros", "blackarch") or "arch" in os_like:
+        return (os_id or "arch", "pacman")
+    if shutil.which("dpkg-query") or os_id in ("debian", "ubuntu", "kali", "parrot", "linuxmint", "pop") or "debian" in os_like:
+        return (os_id or "debian", "dpkg")
+    if shutil.which("rpm") or os_id in ("fedora", "rhel", "centos", "rocky", "alma", "opensuse") or "fedora" in os_like or "suse" in os_like:
+        return (os_id or "fedora", "rpm")
+    if shutil.which("apk") or os_id == "alpine":
+        return ("alpine", "apk")
+    return (os_id or sys_name, "none")
+
+
+def run_cmd(cmd: List[str], timeout: int = 10) -> Tuple[int, str]:
+    try:
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+        return res.returncode, res.stdout
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return 1, ""
+
+
+def matches_query(text: str, terms: List[str], exact: bool = False, name_only: Optional[str] = None) -> bool:
+    if exact:
+        target = (name_only if name_only is not None else text).lower()
+        return target == " ".join(terms).lower()
+    haystack = text.lower()
+    return all(t.lower() in haystack for t in terms)
+
+
+def search_pacman(terms: List[str], exact: bool, include_system: bool) -> List[ToolEntry]:
+    results: List[ToolEntry] = []
+    # Query all installed packages if multiple terms or exact, or use first term for speed
+    query_arg = terms[0] if (len(terms) == 1 and not exact) else "."
+    rc, out = run_cmd(["pacman", "-Qs", query_arg], timeout=15)
+    if rc != 0 or not out:
+        return results
+
+    lines = out.splitlines()
+    i = 0
+    while i < len(lines):
+        header = lines[i]
+        desc = ""
+        if i + 1 < len(lines) and lines[i + 1].startswith(" "):
+            desc = lines[i + 1].strip()
+            i += 2
+        else:
+            i += 1
+
+        # Format: local/pkg-name 1.2.3-1 (group1 group2)
+        m = re.match(r"^[^/]+/(\S+)\s+(\S+)(?:\s+\(([^)]+)\))?", header)
+        if not m:
+            continue
+        pkg_name = m.group(1)
+        pkg_ver = m.group(2)
+        groups = m.group(3) or ""
+
+        is_sys = pkg_name.startswith("lib") or "base" in groups.split()
+        if not include_system and is_sys and not matches_query(pkg_name, terms, exact=exact, name_only=pkg_name):
+            # Still allow if user explicitly searched for it, otherwise keep libraries quieter unless -s
+            pass
+
+        combined = f"{pkg_name} {desc} {groups}"
+        if matches_query(combined, terms, exact=exact, name_only=pkg_name):
+            results.append(
+                ToolEntry(
+                    name=pkg_name,
+                    description=desc or "No description available",
+                    source="pkg",
+                    category=groups,
+                    version=pkg_ver,
+                    is_system=is_sys,
+                )
+            )
+    return results
+
+
+def enrich_pacman_full(entries: List[ToolEntry]) -> None:
+    pkg_names = [e.name for e in entries if e.source == "pkg"]
+    if not pkg_names:
+        return
+
+    rc, out = run_cmd(["pacman", "-Qi"] + pkg_names[:50], timeout=15)
+    if rc == 0 and out:
+        blocks = out.strip().split("\n\n")
+        info_map: Dict[str, Dict[str, str]] = {}
+        for block in blocks:
+            cur: Dict[str, str] = {}
+            last_key = ""
+            for line in block.splitlines():
+                if ":" in line and not line.startswith(" "):
+                    k, v = line.split(":", 1)
+                    last_key = k.strip()
+                    cur[last_key] = v.strip()
+                elif last_key and line.startswith(" "):
+                    cur[last_key] = (cur[last_key] + " " + line.strip()).strip()
+            if "Name" in cur:
+                info_map[cur["Name"]] = cur
+
+        for e in entries:
+            if e.name in info_map:
+                info = info_map[e.name]
+                e.description = info.get("Description", e.description)
+                e.url = info.get("URL", "")
+                e.version = info.get("Version", e.version)
+                if info.get("Groups", "None") != "None":
+                    e.category = info["Groups"]
+
+    # Fetch executable binaries for top matches
+    rc_l, out_l = run_cmd(["pacman", "-Ql"] + pkg_names[:25], timeout=10)
+    if rc_l == 0 and out_l:
+        bin_map: Dict[str, List[str]] = {}
+        for line in out_l.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) != 2:
+                continue
+            p_name, f_path = parts
+            if re.match(r"^/usr/(?:local/)?s?bin/[^/]+$", f_path):
+                bin_map.setdefault(p_name, []).append(f_path)
+        for e in entries:
+            if e.name in bin_map:
+                e.binaries = bin_map[e.name][:10]
+
+
+def search_dpkg(terms: List[str], exact: bool, include_system: bool) -> List[ToolEntry]:
+    results: List[ToolEntry] = []
+    rc, out = run_cmd(
+        ["dpkg-query", "-W", "-f=${Package}\t${Version}\t${Section}\t${binary:Summary}\n"],
+        timeout=15,
+    )
+    if rc != 0 or not out:
+        return results
+
+    for line in out.splitlines():
+        parts = line.split("\t", 3)
+        if len(parts) < 4:
+            continue
+        pkg_name, ver, section, summary = parts
+        is_sys = pkg_name.startswith("lib") or section in ("libs", "admin", "kernel")
+        if matches_query(f"{pkg_name} {summary} {section}", terms, exact=exact, name_only=pkg_name):
+            results.append(
+                ToolEntry(
+                    name=pkg_name,
+                    description=summary,
+                    source="pkg",
+                    category=section,
+                    version=ver,
+                    is_system=is_sys,
+                )
+            )
+    return results
+
+
+def search_rpm(terms: List[str], exact: bool, include_system: bool) -> List[ToolEntry]:
+    results: List[ToolEntry] = []
+    rc, out = run_cmd(
+        ["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{GROUP}\t%{SUMMARY}\n"],
+        timeout=15,
+    )
+    if rc != 0 or not out:
+        return results
+
+    for line in out.splitlines():
+        parts = line.split("\t", 3)
+        if len(parts) < 4:
+            continue
+        pkg_name, ver, group, summary = parts
+        is_sys = pkg_name.startswith("lib") or "System" in group
+        if matches_query(f"{pkg_name} {summary} {group}", terms, exact=exact, name_only=pkg_name):
+            results.append(
+                ToolEntry(
+                    name=pkg_name,
+                    description=summary,
+                    source="pkg",
+                    category=group,
+                    version=ver,
+                    is_system=is_sys,
+                )
+            )
+    return results
+
+
+def search_apk(terms: List[str], exact: bool) -> List[ToolEntry]:
+    results: List[ToolEntry] = []
+    rc, out = run_cmd(["apk", "info", "-d"], timeout=15)
+    if rc != 0 or not out:
+        return results
+
+    for block in out.strip().split("\n\n"):
+        lines = block.splitlines()
+        if not lines:
+            continue
+        m = re.match(r"^(\S+)-(\d[^ ]*)\s+description:$", lines[0])
+        pkg_name = m.group(1) if m else lines[0].split()[0]
+        ver = m.group(2) if m else ""
+        desc = " ".join(l.strip() for l in lines[1:] if l.strip())
+        if matches_query(f"{pkg_name} {desc}", terms, exact=exact, name_only=pkg_name):
+            results.append(ToolEntry(name=pkg_name, description=desc, source="pkg", version=ver))
+    return results
+
+
+def search_brew(terms: List[str], exact: bool) -> List[ToolEntry]:
+    results: List[ToolEntry] = []
+    rc, out = run_cmd(["brew", "info", "--installed", "--json=v2"], timeout=20)
+    if rc != 0 or not out:
+        return results
+    try:
+        data = json.loads(out)
+        for item in data.get("formulae", []) + data.get("casks", []):
+            name = item.get("name") or item.get("token", "")
+            desc = item.get("desc") or ""
+            ver = ""
+            if item.get("installed"):
+                ver = item["installed"][0].get("version", "")
+            url = item.get("homepage", "")
+            if matches_query(f"{name} {desc}", terms, exact=exact, name_only=name):
+                results.append(
+                    ToolEntry(name=name, description=desc, source="pkg", version=ver, url=url)
+                )
+    except json.JSONDecodeError:
+        pass
+    return results
+
+
+def search_man(terms: List[str], exact: bool, include_system: bool) -> List[ToolEntry]:
+    results: List[ToolEntry] = []
+    if not shutil.which("apropos"):
+        return results
+
+    sections = "1,3,5,8" if include_system else "1,8"
+    cmd = ["apropos", "-l", "-s", sections]
+    if exact:
+        cmd.append("-e")
+    else:
+        cmd.append("-a")
+    cmd.extend(terms)
+
+    rc, out = run_cmd(cmd, timeout=10)
+    if rc != 0 or not out:
+        return results
+
+    for line in out.splitlines():
+        m = re.match(r"^(\S+)\s+\(([^)]+)\)\s+-\s+(.*)$", line)
+        if not m:
+            continue
+        cmd_name, sec, desc = m.group(1), m.group(2), m.group(3).strip()
+        is_sys = sec.startswith(("3", "5", "8"))
+        if exact and cmd_name.lower() != " ".join(terms).lower():
+            continue
+        results.append(
+            ToolEntry(
+                name=cmd_name,
+                description=desc,
+                source="man",
+                category=f"man({sec})",
+                is_system=is_sys,
+            )
+        )
+    return results
+
+
+def search_path_bins(terms: List[str], exact: bool, include_system: bool) -> List[ToolEntry]:
+    results: List[ToolEntry] = []
+    seen = set()
+    path_dirs = os.environ.get("PATH", "").split(os.pathsep)
+    for d in path_dirs:
+        p = Path(d)
+        if not p.is_dir():
+            continue
+        is_sys_dir = any(s in d for s in ("/sbin", "/usr/sbin"))
+        if is_sys_dir and not include_system:
+            continue
+        try:
+            for entry in p.iterdir():
+                if entry.name in seen:
+                    continue
+                if not (entry.is_file() and os.access(entry, os.X_OK)):
+                    continue
+                seen.add(entry.name)
+                if matches_query(entry.name, terms, exact=exact, name_only=entry.name):
+                    results.append(
+                        ToolEntry(
+                            name=entry.name,
+                            description=f"Executable binary in {d}",
+                            source="bin",
+                            category="PATH",
+                            path=str(entry),
+                            is_system=is_sys_dir,
+                        )
+                    )
+        except PermissionError:
+            continue
+    return results
+
+
+def merge_and_dedupe(entries: List[ToolEntry], include_system: bool) -> List[ToolEntry]:
+    merged: Dict[str, ToolEntry] = {}
+    priority = {"pkg": 3, "man": 2, "bin": 1}
+
+    for e in entries:
+        if not include_system and e.is_system and e.source == "man":
+            # Keep section 1 & user tools; section 8/3 only when -s or matched pkg
+            if "man(3" in e.category or "man(5" in e.category:
+                continue
+        key = e.name.lower()
+        if key not in merged:
+            merged[key] = e
+        else:
+            existing = merged[key]
+            if priority.get(e.source, 0) > priority.get(existing.source, 0):
+                if not e.path and existing.path:
+                    e.path = existing.path
+                merged[key] = e
+            else:
+                if not existing.path and e.path:
+                    existing.path = e.path
+                if not existing.category and e.category:
+                    existing.category = e.category
+
+    return sorted(merged.values(), key=lambda x: (0 if x.source == "pkg" else 1, x.name.lower()))
+
+
+def highlight_terms(text: str, terms: List[str], c: Colors) -> str:
+    if not c.enabled or not terms:
+        return text
+    pattern = "|".join(re.escape(t) for t in terms if t)
+    if not pattern:
+        return text
+    return re.sub(
+        f"({pattern})",
+        lambda m: f"{c.bold}{c.yellow}{m.group(1)}{c.reset}",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+
+def print_results(
+    entries: List[ToolEntry],
+    terms: List[str],
+    c: Colors,
+    full: bool = False,
+) -> None:
+    if not entries:
+        print(f"{c.red}No matching tools found for:{c.reset} {' '.join(terms)}")
+        return
+
+    print(
+        f"{c.bold}{c.cyan}Found {len(entries)} tool(s){c.reset} "
+        f"{c.dim}for '{' '.join(terms)}'{c.reset}\n"
+    )
+
+    for idx, e in enumerate(entries, 1):
+        name_hl = highlight_terms(e.name, terms, c)
+        desc_hl = highlight_terms(e.description, terms, c)
+        badge_color = c.green if e.source == "pkg" else (c.blue if e.source == "man" else c.magenta)
+        badge = f"{badge_color}[{e.source}]{c.reset}"
+
+        if full:
+            print(f"{c.bold}{idx}. {c.green}{e.name}{c.reset} {badge} {c.dim}{e.version}{c.reset}")
+            print(f"   {c.bold}Description:{c.reset} {desc_hl}")
+            if e.category:
+                print(f"   {c.bold}Category   :{c.reset} {c.cyan}{e.category}{c.reset}")
+            if e.url:
+                print(f"   {c.bold}URL        :{c.reset} {e.url}")
+            if e.path:
+                print(f"   {c.bold}Path       :{c.reset} {e.path}")
+            if e.binaries:
+                bins = ", ".join(Path(b).name for b in e.binaries)
+                print(f"   {c.bold}Commands   :{c.reset} {c.yellow}{bins}{c.reset}")
+            print()
+        else:
+            cat = f" {c.dim}({e.category}){c.reset}" if e.category else ""
+            print(f"  {c.bold}{c.green}{name_hl}{c.reset} {badge}{cat} - {desc_hl}")
+
+
+def run_interactive(entries: List[ToolEntry]) -> None:
+    if not shutil.which("fzf"):
+        print("Interactive mode requires 'fzf' installed.", file=sys.stderr)
+        sys.exit(1)
+    lines = []
+    for e in entries:
+        cat = f" ({e.category})" if e.category else ""
+        lines.append(f"{e.name}\t[{e.source}]{cat}\t{e.description}")
+    proc = subprocess.run(
+        ["fzf", "--delimiter=\t", "--with-nth=1,2,3", "--prompt=name> "],
+        input="\n".join(lines),
+        text=True,
+    )
+    sys.exit(proc.returncode)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="name",
+        description=f"name v{VERSION} - Find installed tools on your system by name or description.",
+        epilog=f"Owner: {OWNER_URL}\nExamples:\n  name xss\n  name -f xss\n  name -s network\n  name -i scanner",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("query", nargs="*", help="Tool name or keyword(s) to search in names & descriptions")
+    parser.add_argument("-f", "--full", action="store_true", help="Show full description, version, category, URL & commands")
+    parser.add_argument("-s", "--system", action="store_true", help="Include system-level tools, daemons & libraries")
+    parser.add_argument("-p", "--pkg", action="store_true", help="Search OS package manager tools only")
+    parser.add_argument("-m", "--man", action="store_true", help="Search man pages (apropos) only")
+    parser.add_argument("-b", "--bin", action="store_true", help="Search executables in $PATH only")
+    parser.add_argument("-e", "--exact", action="store_true", help="Exact tool name match (case-insensitive)")
+    parser.add_argument("-i", "--interactive", action="store_true", help="Open interactive fuzzy search with fzf")
+    parser.add_argument("-n", "--limit", type=int, default=0, help="Limit maximum number of results")
+    parser.add_argument("--json", action="store_true", help="Output results as JSON")
+    parser.add_argument("--no-color", action="store_true", help="Disable colored output")
+    parser.add_argument("-v", "--version", action="store_true", help="Show version and owner info")
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if args.version:
+        print(f"name v{VERSION}")
+        print(f"Owner: {OWNER_URL}")
+        return
+
+    if not args.query:
+        if args.interactive:
+            args.query = ["."]
+        else:
+            parser.print_help()
+            return
+
+    os_name, pkg_mgr = detect_os()
+    terms = args.query
+    if terms == ["."]:
+        terms = [""]
+
+    explicit_source = args.pkg or args.man or args.bin
+    use_pkg = args.pkg or not explicit_source
+    use_man = args.man or not explicit_source
+    use_bin = args.bin or not explicit_source
+
+    entries: List[ToolEntry] = []
+
+    if use_pkg:
+        if pkg_mgr == "pacman":
+            entries.extend(search_pacman(terms, args.exact, args.system))
+        elif pkg_mgr == "dpkg":
+            entries.extend(search_dpkg(terms, args.exact, args.system))
+        elif pkg_mgr == "rpm":
+            entries.extend(search_rpm(terms, args.exact, args.system))
+        elif pkg_mgr == "apk":
+            entries.extend(search_apk(terms, args.exact))
+        elif pkg_mgr == "brew":
+            entries.extend(search_brew(terms, args.exact))
+
+    if use_man and terms != [""]:
+        entries.extend(search_man(terms, args.exact, args.system))
+
+    if use_bin and terms != [""]:
+        entries.extend(search_path_bins(terms, args.exact, args.system))
+
+    merged = merge_and_dedupe(entries, include_system=args.system)
+
+    if args.limit and args.limit > 0:
+        merged = merged[: args.limit]
+
+    if args.full and pkg_mgr == "pacman":
+        enrich_pacman_full(merged)
+
+    if args.interactive:
+        run_interactive(merged)
+        return
+
+    if args.json:
+        print(json.dumps([asdict(e) for e in merged], indent=2))
+        return
+
+    c = Colors(enabled=not args.no_color)
+    print_results(merged, [t for t in terms if t], c, full=args.full)
+
+
+if __name__ == "__main__":
+    main()
